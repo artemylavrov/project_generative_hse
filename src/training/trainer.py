@@ -20,6 +20,7 @@ import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
+from torch.cuda.amp import autocast, GradScaler
 from tqdm import tqdm
 
 from ..models.scengan import ScenGAN
@@ -53,6 +54,8 @@ class ScenGANTrainer:
         lambda_rec: float = 5.0,
         lambda_gp: float = 10.0,
         use_gradient_penalty: bool = False,
+        use_amp: bool = True,
+        gradient_accumulation_steps: int = 1,
         device: str = "cuda" if torch.cuda.is_available() else "cpu",
         checkpoint_dir: str = "models/checkpoints",
         log_dir: str = "runs",
@@ -73,6 +76,8 @@ class ScenGANTrainer:
             lambda_rec: Reconstruction loss weight
             lambda_gp: Gradient penalty weight
             use_gradient_penalty: Whether to use WGAN-GP style gradient penalty
+            use_amp: Whether to use automatic mixed precision (FP16) training
+            gradient_accumulation_steps: Number of steps to accumulate gradients
             device: Training device
             checkpoint_dir: Directory for saving checkpoints
             log_dir: Directory for TensorBoard logs
@@ -89,6 +94,19 @@ class ScenGANTrainer:
         self.lambda_gp = lambda_gp
         self.use_gradient_penalty = use_gradient_penalty
         self.n_critic = n_critic
+        
+        # Performance optimization
+        self.use_amp = use_amp and torch.cuda.is_available()
+        self.gradient_accumulation_steps = gradient_accumulation_steps
+        
+        # Mixed precision scaler
+        if self.use_amp:
+            self.scaler_g = GradScaler()
+            self.scaler_d = GradScaler()
+            print("Mixed Precision Training (AMP) enabled")
+        else:
+            self.scaler_g = None
+            self.scaler_d = None
         
         # Optimizers
         self.optimizer_g = optim.Adam(
@@ -156,75 +174,154 @@ class ScenGANTrainer:
         
         for batch_idx, batch in enumerate(pbar):
             # Move batch to device
-            history = batch["history"].to(self.device)
-            history_power = batch["history_power"].to(self.device)
-            future_features = batch["future_features"].to(self.device)
-            target = batch["target"].to(self.device)
+            history = batch["history"].to(self.device, non_blocking=True)
+            history_power = batch["history_power"].to(self.device, non_blocking=True)
+            future_features = batch["future_features"].to(self.device, non_blocking=True)
+            target = batch["target"].to(self.device, non_blocking=True)
             
             # === Discriminator update ===
             for _ in range(self.n_critic):
-                self.optimizer_d.zero_grad()
-                
                 # Generate fake scenarios
                 with torch.no_grad():
+                    if self.use_amp:
+                        with autocast():
+                            fake = self.model.generate(
+                                history, history_power, future_features
+                            )
+                    else:
+                        fake = self.model.generate(
+                            history, history_power, future_features
+                        )
+                
+                # Forward pass with AMP
+                if self.use_amp:
+                    with autocast():
+                        # Discriminate real and fake
+                        real_scores = self.model.discriminate(
+                            target, history, history_power, future_features
+                        )
+                        fake_scores = self.model.discriminate(
+                            fake.detach(), history, history_power, future_features
+                        )
+                        
+                        # Discriminator loss
+                        d_losses = self.model.compute_discriminator_loss(
+                            real_scores, fake_scores
+                        )
+                        
+                        # Gradient penalty (optional)
+                        if self.use_gradient_penalty:
+                            gp = self._gradient_penalty(
+                                target, fake.detach(),
+                                history, history_power, future_features
+                            )
+                            d_losses["total"] = d_losses["total"] + self.lambda_gp * gp
+                    
+                    # Backward pass with scaler
+                    self.scaler_d.scale(d_losses["total"]).backward()
+                    self.scaler_d.step(self.optimizer_d)
+                    self.scaler_d.update()
+                    self.optimizer_d.zero_grad()
+                else:
+                    # Discriminate real and fake
+                    real_scores = self.model.discriminate(
+                        target, history, history_power, future_features
+                    )
+                    fake_scores = self.model.discriminate(
+                        fake.detach(), history, history_power, future_features
+                    )
+                    
+                    # Discriminator loss
+                    d_losses = self.model.compute_discriminator_loss(
+                        real_scores, fake_scores
+                    )
+                    
+                    # Gradient penalty (optional)
+                    if self.use_gradient_penalty:
+                        gp = self._gradient_penalty(
+                            target, fake.detach(),
+                            history, history_power, future_features
+                        )
+                        d_losses["total"] = d_losses["total"] + self.lambda_gp * gp
+                    
+                    d_losses["total"].backward()
+                    self.optimizer_d.step()
+                    self.optimizer_d.zero_grad()
+            
+            # === Generator update ===
+            if self.use_amp:
+                with autocast():
+                    # Generate fake scenarios
                     fake = self.model.generate(
                         history, history_power, future_features
                     )
+                    
+                    # Get discriminator scores and features
+                    fake_scores = self.model.discriminate(
+                        fake, history, history_power, future_features
+                    )
+                    real_features = self.model.get_discriminator_features(
+                        target, history, history_power, future_features
+                    )
+                    fake_features = self.model.get_discriminator_features(
+                        fake, history, history_power, future_features
+                    )
+                    
+                    # Generator loss
+                    g_losses = self.model.compute_generator_loss(
+                        fake_scores, real_features, fake_features,
+                        fake, target,
+                        lambda_adv=self.lambda_adv,
+                        lambda_fm=self.lambda_fm,
+                        lambda_rec=self.lambda_rec,
+                    )
+                    
+                    # Scale loss for gradient accumulation
+                    g_losses["total"] = g_losses["total"] / self.gradient_accumulation_steps
                 
-                # Discriminate real and fake
-                real_scores = self.model.discriminate(
+                # Backward pass with scaler
+                self.scaler_g.scale(g_losses["total"]).backward()
+                
+                # Update weights every gradient_accumulation_steps
+                if (batch_idx + 1) % self.gradient_accumulation_steps == 0:
+                    self.scaler_g.step(self.optimizer_g)
+                    self.scaler_g.update()
+                    self.optimizer_g.zero_grad()
+            else:
+                # Generate fake scenarios
+                fake = self.model.generate(
+                    history, history_power, future_features
+                )
+                
+                # Get discriminator scores and features
+                fake_scores = self.model.discriminate(
+                    fake, history, history_power, future_features
+                )
+                real_features = self.model.get_discriminator_features(
                     target, history, history_power, future_features
                 )
-                fake_scores = self.model.discriminate(
-                    fake.detach(), history, history_power, future_features
+                fake_features = self.model.get_discriminator_features(
+                    fake, history, history_power, future_features
                 )
                 
-                # Discriminator loss
-                d_losses = self.model.compute_discriminator_loss(
-                    real_scores, fake_scores
+                # Generator loss
+                g_losses = self.model.compute_generator_loss(
+                    fake_scores, real_features, fake_features,
+                    fake, target,
+                    lambda_adv=self.lambda_adv,
+                    lambda_fm=self.lambda_fm,
+                    lambda_rec=self.lambda_rec,
                 )
                 
-                # Gradient penalty (optional)
-                if self.use_gradient_penalty:
-                    gp = self._gradient_penalty(
-                        target, fake.detach(),
-                        history, history_power, future_features
-                    )
-                    d_losses["total"] = d_losses["total"] + self.lambda_gp * gp
+                # Scale loss for gradient accumulation
+                g_losses["total"] = g_losses["total"] / self.gradient_accumulation_steps
                 
-                d_losses["total"].backward()
-                self.optimizer_d.step()
-            
-            # === Generator update ===
-            self.optimizer_g.zero_grad()
-            
-            # Generate fake scenarios
-            fake = self.model.generate(
-                history, history_power, future_features
-            )
-            
-            # Get discriminator scores and features
-            fake_scores = self.model.discriminate(
-                fake, history, history_power, future_features
-            )
-            real_features = self.model.get_discriminator_features(
-                target, history, history_power, future_features
-            )
-            fake_features = self.model.get_discriminator_features(
-                fake, history, history_power, future_features
-            )
-            
-            # Generator loss
-            g_losses = self.model.compute_generator_loss(
-                fake_scores, real_features, fake_features,
-                fake, target,
-                lambda_adv=self.lambda_adv,
-                lambda_fm=self.lambda_fm,
-                lambda_rec=self.lambda_rec,
-            )
-            
-            g_losses["total"].backward()
-            self.optimizer_g.step()
+                g_losses["total"].backward()
+                
+                # Update weights every gradient_accumulation_steps
+                if (batch_idx + 1) % self.gradient_accumulation_steps == 0:
+                    self.optimizer_g.step()
+                    self.optimizer_g.zero_grad()
             
             # Update epoch losses
             epoch_losses["g_total"] += g_losses["total"].item()
