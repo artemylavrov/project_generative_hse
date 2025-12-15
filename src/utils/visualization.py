@@ -49,13 +49,23 @@ def plot_scenarios(
     n_scenarios, horizon = scenarios.shape
     n_show = min(n_show, n_scenarios)
     
+    # Determine actual horizon from target if provided
+    if target is not None:
+        actual_horizon = len(target)
+        # Trim scenarios if they are longer than target
+        if horizon > actual_horizon:
+            scenarios = scenarios[:, :actual_horizon]
+            horizon = actual_horizon
+    else:
+        actual_horizon = horizon
+    
     fig, ax = plt.subplots(figsize=figsize)
     
     # X-axis
     if timestamps is not None:
-        x = timestamps
+        x = timestamps[:actual_horizon]
     else:
-        x = np.arange(horizon)
+        x = np.arange(actual_horizon)
     
     # Plot scenarios
     for i in range(n_show):
@@ -74,7 +84,7 @@ def plot_scenarios(
     
     # Plot target
     if target is not None:
-        ax.plot(x, target, color="red", linewidth=2, linestyle="--", label="Actual")
+        ax.plot(x[:len(target)], target, color="red", linewidth=2, linestyle="--", label="Actual")
     
     ax.set_xlabel("Time Step" if timestamps is None else "Time")
     ax.set_ylabel(ylabel)
